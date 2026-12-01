@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ironhook VERSION 0.1.0 LANGUAGES CXX)
+project(ironhook VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,7 +12,7 @@ endif()
 option(IRONHOOK_BUILD_TESTS "Build the unit tests" ON)
 option(IRONHOOK_SANITIZE "Build with AddressSanitizer + UBSan" OFF)
 
-add_library(ironhook_core src/entropy.cpp src/rules.cpp src/scanner.cpp)
+add_library(ironhook_core src/entropy.cpp src/rules.cpp src/scanner.cpp src/git.cpp)
 target_include_directories(ironhook_core PUBLIC include)
 target_compile_options(ironhook_core PRIVATE -Wall -Wextra -Wpedantic)
 

@@ -7,11 +7,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "ironhook/entropy.hpp"
+#include "ironhook/git.hpp"
 #include "ironhook/rules.hpp"
 #include "ironhook/scanner.hpp"
 
@@ -197,6 +199,103 @@ static void test_very_long_line_does_not_crash() {
     CHECK(scan(line).empty());
 }
 
+// ---- git integration (temporary repositories) ------------------------------
+static int sh(const std::string& cmd) { return std::system((cmd + " >/dev/null 2>&1").c_str()); }
+
+static fs::path make_repo(const std::string& tag) {
+    const fs::path root =
+        fs::temp_directory_path() / ("ironhook-git-" + tag + "-" + std::to_string(std::rand()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    sh("git -C " + ironhook::shell_quote(root.string()) + " init -q");
+    return root;
+}
+
+static int git_in(const fs::path& repo, const std::string& args) {
+    return sh("git -C " + ironhook::shell_quote(repo.string()) + " " + args);
+}
+
+static void test_staged_scans_index_not_worktree() {
+    const fs::path repo = make_repo("staged");
+    write_file(repo / "leak.txt", "k=" + aws_key() + "\n");
+    write_file(repo / "dir with space" / "o'dd.env", "t=" + gh_token() + "\n");
+    write_file(repo / "clean.txt", "hello\n");
+    write_file(repo / "unstaged.txt", "k=" + aws_key() + "\n");  // never added
+    CHECK(git_in(repo, "add leak.txt clean.txt 'dir with space'") == 0);
+
+    // Fix the working copy after staging: the staged blob still has the secret.
+    write_file(repo / "leak.txt", "k=removed\n");
+
+    auto r = ironhook::scan_staged(repo);
+    CHECK(r.errors.empty());
+    CHECK(r.files_scanned == 3);
+    CHECK(r.findings.size() == 2);
+    bool saw_leak = false, saw_odd = false;
+    for (const auto& f : r.findings) {
+        if (f.file == "leak.txt" && f.rule_id == "aws-access-key-id") saw_leak = true;
+        if (f.file == "dir with space/o'dd.env") saw_odd = true;
+        CHECK(f.match.find(aws_key()) == std::string::npos);
+    }
+    CHECK(saw_leak);
+    CHECK(saw_odd);
+
+    // Staging the fix clears the finding.
+    CHECK(git_in(repo, "add leak.txt") == 0);
+    CHECK(ironhook::scan_staged(repo).findings.size() == 1);
+    fs::remove_all(repo);
+}
+
+static void test_staged_skips_binary_and_deleted() {
+    const fs::path repo = make_repo("bin");
+    write_file(repo / "blob.bin", std::string("\0\1\2", 3) + aws_key());
+    write_file(repo / "gone.txt", "k=" + aws_key() + "\n");
+    CHECK(git_in(repo, "add .") == 0);
+    CHECK(git_in(repo, "rm -q --cached gone.txt") == 0);
+    auto r = ironhook::scan_staged(repo);
+    CHECK(r.findings.empty());
+    CHECK(r.files_scanned == 0);
+    CHECK(r.files_skipped == 1);
+    fs::remove_all(repo);
+}
+
+static void test_staged_outside_repo_is_error() {
+    const fs::path dir = fs::temp_directory_path() / ("ironhook-norepo-" + std::to_string(std::rand()));
+    fs::create_directories(dir);
+    // GIT_CEILING_DIRECTORIES is not needed: temp dirs are not inside a repo.
+    auto r = ironhook::scan_staged(dir / "missing");
+    CHECK(r.errors.size() == 1);
+    fs::remove_all(dir);
+}
+
+static void test_install_hook() {
+    const fs::path repo = make_repo("hook");
+    const fs::path hook = repo / ".git" / "hooks" / "pre-commit";
+
+    auto r = ironhook::install_hook(repo, "/opt/my tools/ironhook", false);
+    CHECK(r.ok);
+    CHECK(fs::exists(hook));
+    CHECK((fs::status(hook).permissions() & fs::perms::owner_exec) != fs::perms::none);
+    std::ifstream in(hook);
+    const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(body.find("'/opt/my tools/ironhook' scan --staged") != std::string::npos);
+
+    // Re-installing over our own hook is fine.
+    CHECK(ironhook::install_hook(repo, "ironhook", false).ok);
+
+    // A foreign hook is kept unless forced.
+    write_file(hook, "#!/bin/sh\necho mine\n");
+    CHECK(!ironhook::install_hook(repo, "ironhook", false).ok);
+    CHECK(ironhook::install_hook(repo, "ironhook", true).ok);
+
+    CHECK(!ironhook::install_hook(repo / "missing", "ironhook", false).ok);
+    fs::remove_all(repo);
+}
+
+static void test_shell_quote() {
+    CHECK(ironhook::shell_quote("a b") == "'a b'");
+    CHECK(ironhook::shell_quote("it's") == "'it'\\''s'");
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); };
     const T tests[] = {
@@ -216,6 +315,11 @@ int main() {
         {"directory_scan", test_directory_scan},
         {"large_file_is_skipped", test_large_file_is_skipped},
         {"very_long_line_does_not_crash", test_very_long_line_does_not_crash},
+        {"staged_scans_index_not_worktree", test_staged_scans_index_not_worktree},
+        {"staged_skips_binary_and_deleted", test_staged_skips_binary_and_deleted},
+        {"staged_outside_repo_is_error", test_staged_outside_repo_is_error},
+        {"install_hook", test_install_hook},
+        {"shell_quote", test_shell_quote},
     };
 
     int failed_tests = 0;

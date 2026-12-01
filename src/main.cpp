@@ -2,6 +2,9 @@
 #include <string>
 #include <vector>
 
+#include <filesystem>
+
+#include "ironhook/git.hpp"
 #include "ironhook/rules.hpp"
 #include "ironhook/scanner.hpp"
 
@@ -15,6 +18,8 @@ void usage(std::ostream& os) {
     os << "ironhook " << IRONHOOK_VERSION << " - catch secrets before they are committed\n\n"
        << "usage:\n"
        << "  ironhook scan [path ...] [--no-entropy]   scan files or directories (default: .)\n"
+       << "  ironhook scan --staged [--no-entropy]     scan what is staged in the git index\n"
+       << "  ironhook install-hook [--force]           add a git pre-commit hook that runs scan --staged\n"
        << "  ironhook rules                            list built-in detection rules\n"
        << "  ironhook version\n\n"
        << "exit codes: 0 clean, 1 findings, 2 usage or I/O error\n"
@@ -32,8 +37,11 @@ int cmd_rules() {
 int cmd_scan(const std::vector<std::string>& args) {
     ironhook::ScanOptions opts;
     std::vector<std::string> paths;
+    bool staged = false;
     for (const std::string& a : args) {
-        if (a == "--no-entropy") {
+        if (a == "--staged") {
+            staged = true;
+        } else if (a == "--no-entropy") {
             opts.use_entropy_filter = false;
         } else if (!a.empty() && a[0] == '-') {
             std::cerr << "ironhook: unknown option " << a << "\n";
@@ -42,13 +50,18 @@ int cmd_scan(const std::vector<std::string>& args) {
             paths.push_back(a);
         }
     }
+    if (staged && !paths.empty()) {
+        std::cerr << "ironhook: --staged does not take paths\n";
+        return 2;
+    }
     if (paths.empty()) paths.push_back(".");
 
     std::size_t findings = 0, scanned = 0, skipped = 0;
     bool had_error = false;
 
     for (const std::string& p : paths) {
-        const ironhook::ScanReport report = ironhook::scan_path(p, opts);
+        const ironhook::ScanReport report =
+            staged ? ironhook::scan_staged(p, opts) : ironhook::scan_path(p, opts);
         for (const std::string& e : report.errors) {
             std::cerr << "ironhook: " << e << "\n";
             had_error = true;
@@ -67,6 +80,33 @@ int cmd_scan(const std::vector<std::string>& args) {
               << " skipped)\n";
     if (had_error) return 2;
     return findings > 0 ? 1 : 0;
+}
+
+int cmd_install_hook(const std::vector<std::string>& args, const char* argv0) {
+    bool force = false;
+    for (const std::string& a : args) {
+        if (a == "--force") {
+            force = true;
+        } else {
+            std::cerr << "ironhook: unknown option " << a << "\n";
+            return 2;
+        }
+    }
+    // Absolute path so the hook works no matter what PATH git runs it with.
+    // A bare name (found via PATH) is kept as is.
+    std::string exe = argv0;
+    if (exe.find('/') != std::string::npos) {
+        std::error_code ec;
+        const auto abs = std::filesystem::absolute(exe, ec);
+        if (!ec) exe = abs.lexically_normal().string();
+    }
+    const ironhook::HookResult r = ironhook::install_hook(".", exe, force);
+    if (!r.ok) {
+        std::cerr << "ironhook: " << r.message << "\n";
+        return 2;
+    }
+    std::cout << "installed " << r.message << "\n";
+    return 0;
 }
 
 }  // namespace
@@ -88,6 +128,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "rules") return cmd_rules();
+    if (cmd == "install-hook")
+        return cmd_install_hook(std::vector<std::string>(args.begin() + 1, args.end()), argv[0]);
     if (cmd == "scan") return cmd_scan(std::vector<std::string>(args.begin() + 1, args.end()));
 
     std::cerr << "ironhook: unknown command '" << cmd << "'\n";

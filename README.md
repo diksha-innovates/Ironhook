@@ -4,9 +4,9 @@ A small C++17 secret scanner meant to run before code leaves your machine. It
 reads files, finds API keys, tokens and private keys, and exits non-zero so a
 git pre-commit hook can stop the commit.
 
-**Status: v0.1, first working slice.** The scanner core and CLI are done and
-tested. Staged-files mode, the hook installer and JSON output are next (see
-[Roadmap](#roadmap)).
+**Status: v0.2.** The scanner core, CLI, `--staged` mode and the pre-commit
+hook installer are done and tested. Literal prefilters and JSON output are next
+(see [Roadmap](#roadmap)).
 
 ## Problem it solves
 
@@ -42,6 +42,17 @@ compiler.
 * **Entropy** (`src/entropy.cpp`) is Shannon entropy over bytes. It is only used
   by the generic rule, so `password = "hunter2hunter2"` style noise is
   filtered while random-looking values still get reported.
+* **Staged mode** (`src/git.cpp`): `scan --staged` lists staged files with
+  `git diff --cached --name-only -z --diff-filter=ACMR` and reads each one's
+  index blob with `git cat-file blob :<path>`. It scans exactly what will be
+  committed, not the working copy, so a secret that was staged and then
+  deleted from the file on disk is still caught. Deleted files, submodules,
+  binary blobs and blobs over 1 MiB are skipped.
+* **Hook installer**: `install-hook` asks git for the hooks directory
+  (`git rev-parse --git-path hooks`, which respects worktrees and
+  `core.hooksPath`) and writes an executable `pre-commit` that runs
+  `ironhook scan --staged`. It will not overwrite a hook it did not write
+  unless given `--force`.
 * **Redaction**: findings never print the full secret, only the first four
   characters and the length, for example `AKIA**** (len=20)`. This matters
   because scanner output ends up in CI logs.
@@ -55,8 +66,14 @@ cmake --build build
 ./build/ironhook scan .                 # scan the current directory
 ./build/ironhook scan src/config.env    # scan one file
 ./build/ironhook scan . --no-entropy    # report generic matches regardless of entropy
+./build/ironhook scan --staged          # scan what is staged in this git repo
+./build/ironhook install-hook           # run scan --staged before every commit
 ./build/ironhook rules
 ```
+
+`install-hook` records the path the binary was invoked by, so run it from the
+repository root using the path you want the hook to call. A blocked commit can
+be pushed through once with `git commit --no-verify`.
 
 Exit codes: `0` clean, `1` findings, `2` usage or I/O error. To silence one
 line, add the comment marker `ironhook:allow` to it.
@@ -81,11 +98,16 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-16 test cases, 52 checks, all passing under AddressSanitizer and UBSan. They
+21 test cases, 78 checks, all passing in a Release build and under
+AddressSanitizer and UBSan. They
 cover every rule, placeholder and low-entropy filtering, the allow marker,
 overlap handling, redaction, CRLF line endings, directory walking (including
 skipped `.git`, `build` and binary files), the size limit, and a 200,000
-character line. Test fixtures are assembled from pieces at runtime so the
+character line. The git tests create throwaway repositories with `git init`
+and check that `--staged` reads the index rather than the working copy, handles
+paths with spaces and quotes, skips binary and deleted files, and that
+`install-hook` writes an executable hook and refuses to clobber a foreign one
+without `--force`. They need `git` on the PATH. Test fixtures are assembled from pieces at runtime so the
 repository itself stays clean when scanned.
 
 I also broke the AWS rule on purpose (16 characters changed to 15) to confirm
@@ -99,6 +121,13 @@ the suite fails when detection regresses: 6 of 16 tests failed, as expected.
   20.4 s). That is fine for a pre-commit check on a few staged files and too
   slow for whole large trees. Cutting it down with literal prefilters is the
   next planned change, and the numbers above are the baseline to beat.
+* `--staged` starts one or two `git` processes per staged file. That is fine
+  for normal commits but slow for a commit that stages thousands of files.
+* `--staged` scans whole staged files, not only the added lines, so an old
+  secret already in a file is reported again when any line of that file
+  changes.
+* `install-hook` must be run from the repository root and writes the absolute
+  path of the binary into the hook; moving the binary breaks the hook.
 * Lines longer than 10,000 characters are truncated before matching, because
   deeply backtracking regexes on minified files can overflow the stack.
 * Pattern-based detection only. Ironhook cannot tell whether a key is live and
@@ -107,7 +136,7 @@ the suite fails when detection regresses: 6 of 16 tests failed, as expected.
 ## Roadmap
 
 - [x] Scanner core, eight token rules plus a generic rule, redacted output, CLI
-- [ ] `--staged` mode (scan what is about to be committed) and `install-hook`
+- [x] `--staged` mode (scan what is about to be committed) and `install-hook`
 - [ ] Literal prefilters to speed up scanning, with before/after numbers
 - [ ] JSON output and a baseline file for known, accepted findings
 - [ ] CI workflow and a script that explains findings via an LLM without ever
