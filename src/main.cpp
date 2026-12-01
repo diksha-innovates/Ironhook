@@ -1,0 +1,96 @@
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "ironhook/rules.hpp"
+#include "ironhook/scanner.hpp"
+
+#ifndef IRONHOOK_VERSION
+#define IRONHOOK_VERSION "0.0.0"
+#endif
+
+namespace {
+
+void usage(std::ostream& os) {
+    os << "ironhook " << IRONHOOK_VERSION << " - catch secrets before they are committed\n\n"
+       << "usage:\n"
+       << "  ironhook scan [path ...] [--no-entropy]   scan files or directories (default: .)\n"
+       << "  ironhook rules                            list built-in detection rules\n"
+       << "  ironhook version\n\n"
+       << "exit codes: 0 clean, 1 findings, 2 usage or I/O error\n"
+       << "suppress one line with the comment marker  ironhook:allow\n";
+}
+
+int cmd_rules() {
+    for (const auto& r : ironhook::builtin_rules()) {
+        std::cout << r.id << "  [" << ironhook::to_string(r.severity) << "]  " << r.description
+                  << "\n";
+    }
+    return 0;
+}
+
+int cmd_scan(const std::vector<std::string>& args) {
+    ironhook::ScanOptions opts;
+    std::vector<std::string> paths;
+    for (const std::string& a : args) {
+        if (a == "--no-entropy") {
+            opts.use_entropy_filter = false;
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "ironhook: unknown option " << a << "\n";
+            return 2;
+        } else {
+            paths.push_back(a);
+        }
+    }
+    if (paths.empty()) paths.push_back(".");
+
+    std::size_t findings = 0, scanned = 0, skipped = 0;
+    bool had_error = false;
+
+    for (const std::string& p : paths) {
+        const ironhook::ScanReport report = ironhook::scan_path(p, opts);
+        for (const std::string& e : report.errors) {
+            std::cerr << "ironhook: " << e << "\n";
+            had_error = true;
+        }
+        for (const ironhook::Finding& f : report.findings) {
+            std::cout << f.file << ":" << f.line << ":" << f.column << ": ["
+                      << ironhook::to_string(f.severity) << "] " << f.rule_id << " " << f.match
+                      << "\n";
+        }
+        findings += report.findings.size();
+        scanned += report.files_scanned;
+        skipped += report.files_skipped;
+    }
+
+    std::cerr << findings << " finding(s) in " << scanned << " file(s) scanned (" << skipped
+              << " skipped)\n";
+    if (had_error) return 2;
+    return findings > 0 ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::vector<std::string> args(argv + 1, argv + argc);
+    if (args.empty()) {
+        usage(std::cerr);
+        return 2;
+    }
+
+    const std::string& cmd = args[0];
+    if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+        usage(std::cout);
+        return 0;
+    }
+    if (cmd == "version" || cmd == "--version") {
+        std::cout << "ironhook " << IRONHOOK_VERSION << "\n";
+        return 0;
+    }
+    if (cmd == "rules") return cmd_rules();
+    if (cmd == "scan") return cmd_scan(std::vector<std::string>(args.begin() + 1, args.end()));
+
+    std::cerr << "ironhook: unknown command '" << cmd << "'\n";
+    usage(std::cerr);
+    return 2;
+}

@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.16)
+project(ironhook VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(IRONHOOK_BUILD_TESTS "Build the unit tests" ON)
+option(IRONHOOK_SANITIZE "Build with AddressSanitizer + UBSan" OFF)
+
+add_library(ironhook_core src/entropy.cpp src/rules.cpp src/scanner.cpp)
+target_include_directories(ironhook_core PUBLIC include)
+target_compile_options(ironhook_core PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(ironhook src/main.cpp)
+target_link_libraries(ironhook PRIVATE ironhook_core)
+target_compile_definitions(ironhook PRIVATE IRONHOOK_VERSION="${PROJECT_VERSION}")
+target_compile_options(ironhook PRIVATE -Wall -Wextra -Wpedantic)
+
+if(IRONHOOK_SANITIZE)
+  foreach(t ironhook_core ironhook)
+    target_compile_options(${t} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${t} PRIVATE -fsanitize=address,undefined)
+  endforeach()
+endif()
+
+if(IRONHOOK_BUILD_TESTS)
+  enable_testing()
+  add_executable(ironhook_tests tests/test_main.cpp)
+  target_link_libraries(ironhook_tests PRIVATE ironhook_core)
+  target_compile_options(ironhook_tests PRIVATE -Wall -Wextra -Wpedantic)
+  if(IRONHOOK_SANITIZE)
+    target_compile_options(ironhook_tests PRIVATE -fsanitize=address,undefined)
+    target_link_options(ironhook_tests PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME ironhook_tests COMMAND ironhook_tests)
+endif()
