@@ -3,6 +3,8 @@
 // (including Ironhook itself) would flag.
 
 #include <cmath>
+#include <cstdio>
+#include <sys/wait.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -296,6 +298,93 @@ static void test_shell_quote() {
     CHECK(ironhook::shell_quote("it's") == "'it'\\''s'");
 }
 
+// ---- slice C: prefilters and JSON -------------------------------------------
+static std::vector<std::string> mixed_corpus() {
+    return {
+        "key = " + aws_key(),
+        "x " + gh_token() + " y " + slack_token(),
+        "API_KEY=\"" + google_key() + "\"",
+        "stripe: " + stripe_key(),
+        pem_header(),
+        "Authorization: Bearer " + jwt(),
+        "Token: \"Zk3$q9!Lp0@Wv7#r\"",
+        std::string("SECRET_VALUE = 'n8Qw") + "2Er5Ty7Ui9Op'",
+        "int main() { return 0; }",
+        "aws_key = " + aws_key() + " and " + gh_token(),
+    };
+}
+
+static void test_prefilter_gives_same_findings() {
+    ironhook::ScanOptions on, off;
+    off.use_prefilter = false;
+    for (bool entropy : {true, false}) {
+        on.use_entropy_filter = off.use_entropy_filter = entropy;
+        for (const std::string& line : mixed_corpus()) {
+            const auto a = ironhook::scan_text("t", line, on);
+            const auto b = ironhook::scan_text("t", line, off);
+            CHECK(a.size() == b.size());
+            for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                CHECK(a[i].rule_id == b[i].rule_id);
+                CHECK(a[i].column == b[i].column);
+            }
+        }
+    }
+}
+
+static void test_prefilter_pass() {
+    for (const ironhook::Rule& r : ironhook::builtin_rules()) {
+        CHECK(!r.anchors.empty());
+        CHECK(!ironhook::prefilter_pass(r, "int x = 1;", "int x = 1;"));
+    }
+    const ironhook::Rule& generic = ironhook::builtin_rules().back();
+    CHECK(ironhook::prefilter_pass(generic, "API_KEY=1", "api_key=1"));
+    const ironhook::Rule& aws = ironhook::builtin_rules().front();
+    CHECK(ironhook::prefilter_pass(aws, aws_key(), "irrelevant"));
+}
+
+static void test_json_escape() {
+    CHECK(ironhook::json_escape("plain") == "plain");
+    CHECK(ironhook::json_escape("a\"b\\c") == "a\\\"b\\\\c");
+    CHECK(ironhook::json_escape("t\tn\n") == "t\\tn\\n");
+    CHECK(ironhook::json_escape(std::string("\x01", 1)) == "\\u0001");
+}
+
+static std::string run_capture(const std::string& cmd, int& status) {
+    std::string out;
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) { status = -1; return out; }
+    char buf[4096];
+    std::size_t n;
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+    status = pclose(p);
+    return out;
+}
+
+static void test_cli_json_output() {
+    const fs::path dir = fs::temp_directory_path() / ("ironhook-json-" + std::to_string(std::rand()));
+    fs::remove_all(dir);
+    write_file(dir / "a \"q\".env", "aws = " + aws_key() + "\n");
+    write_file(dir / "clean.txt", "nothing here\n");
+    const std::string exe = IRONHOOK_EXE;
+    int status = 0;
+    std::string out = run_capture("'" + exe + "' scan --format json '" + dir.string() + "' 2>/dev/null", status);
+    CHECK(WEXITSTATUS(status) == 1);
+    CHECK(out.find("{\"findings\":[") == 0);
+    CHECK(out.find("\"rule\":\"aws-access-key-id\"") != std::string::npos);
+    CHECK(out.find("a \\\"q\\\".env") != std::string::npos);
+    CHECK(out.find("\"line\":1,\"column\":7") != std::string::npos);
+    CHECK(out.find("\"files_scanned\":2") != std::string::npos);
+    CHECK(out.find(aws_key()) == std::string::npos);  // never the full secret
+
+    out = run_capture("'" + exe + "' scan --format=json '" + (dir / "clean.txt").string() + "' 2>/dev/null", status);
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(out.find("{\"findings\":[],") == 0);
+
+    run_capture("'" + exe + "' scan --format xml . 2>/dev/null", status);
+    CHECK(WEXITSTATUS(status) == 2);
+    fs::remove_all(dir);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); };
     const T tests[] = {
@@ -320,6 +409,10 @@ int main() {
         {"staged_outside_repo_is_error", test_staged_outside_repo_is_error},
         {"install_hook", test_install_hook},
         {"shell_quote", test_shell_quote},
+        {"prefilter_gives_same_findings", test_prefilter_gives_same_findings},
+        {"prefilter_pass", test_prefilter_pass},
+        {"json_escape", test_json_escape},
+        {"cli_json_output", test_cli_json_output},
     };
 
     int failed_tests = 0;

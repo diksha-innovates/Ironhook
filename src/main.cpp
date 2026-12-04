@@ -19,6 +19,8 @@ void usage(std::ostream& os) {
        << "usage:\n"
        << "  ironhook scan [path ...] [--no-entropy]   scan files or directories (default: .)\n"
        << "  ironhook scan --staged [--no-entropy]     scan what is staged in the git index\n"
+       << "    --format text|json                      output format (default: text)\n"
+       << "    --no-prefilter                          run every regex on every line (slower)\n"
        << "  ironhook install-hook [--force]           add a git pre-commit hook that runs scan --staged\n"
        << "  ironhook rules                            list built-in detection rules\n"
        << "  ironhook version\n\n"
@@ -38,8 +40,29 @@ int cmd_scan(const std::vector<std::string>& args) {
     ironhook::ScanOptions opts;
     std::vector<std::string> paths;
     bool staged = false;
-    for (const std::string& a : args) {
-        if (a == "--staged") {
+    bool json = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--format" || a.rfind("--format=", 0) == 0) {
+            std::string v;
+            if (a == "--format") {
+                if (i + 1 >= args.size()) {
+                    std::cerr << "ironhook: --format needs a value (text or json)\n";
+                    return 2;
+                }
+                v = args[++i];
+            } else {
+                v = a.substr(9);
+            }
+            if (v == "json") {
+                json = true;
+            } else if (v != "text") {
+                std::cerr << "ironhook: unknown format '" << v << "' (use text or json)\n";
+                return 2;
+            }
+        } else if (a == "--no-prefilter") {
+            opts.use_prefilter = false;
+        } else if (a == "--staged") {
             staged = true;
         } else if (a == "--no-entropy") {
             opts.use_entropy_filter = false;
@@ -56,8 +79,9 @@ int cmd_scan(const std::vector<std::string>& args) {
     }
     if (paths.empty()) paths.push_back(".");
 
-    std::size_t findings = 0, scanned = 0, skipped = 0;
+    std::size_t findings = 0, scanned = 0, skipped = 0, bytes = 0;
     bool had_error = false;
+    if (json) std::cout << "{\"findings\":[";
 
     for (const std::string& p : paths) {
         const ironhook::ScanReport report =
@@ -67,17 +91,33 @@ int cmd_scan(const std::vector<std::string>& args) {
             had_error = true;
         }
         for (const ironhook::Finding& f : report.findings) {
+            if (json) {
+                using ironhook::json_escape;
+                std::cout << (findings > 0 ? ",\n" : "\n") << "{\"rule\":\"" << json_escape(f.rule_id)
+                          << "\",\"file\":\"" << json_escape(f.file) << "\",\"line\":" << f.line
+                          << ",\"column\":" << f.column << ",\"severity\":\""
+                          << ironhook::to_string(f.severity) << "\",\"match\":\""
+                          << json_escape(f.match) << "\"}";
+                ++findings;
+                continue;
+            }
+            ++findings;
             std::cout << f.file << ":" << f.line << ":" << f.column << ": ["
                       << ironhook::to_string(f.severity) << "] " << f.rule_id << " " << f.match
                       << "\n";
         }
-        findings += report.findings.size();
+        bytes += report.bytes_scanned;
         scanned += report.files_scanned;
         skipped += report.files_skipped;
     }
 
+    if (json) {
+        std::cout << (findings > 0 ? "\n" : "") << "],\"files_scanned\":" << scanned
+                  << ",\"files_skipped\":" << skipped << ",\"bytes_scanned\":" << bytes
+                  << ",\"errors\":" << (had_error ? "true" : "false") << "}\n";
+    }
     std::cerr << findings << " finding(s) in " << scanned << " file(s) scanned (" << skipped
-              << " skipped)\n";
+              << " skipped, " << bytes << " bytes)\n";
     if (had_error) return 2;
     return findings > 0 ? 1 : 0;
 }

@@ -19,7 +19,16 @@ struct Rule {
     Severity severity;
     double min_entropy;  // 0 = no entropy requirement
     bool redact;         // false when the match is a label, not a secret (private key header)
+    // Literal prefilter: the regex only runs on a line containing at least one
+    // of these substrings. Empty = always run. Matched case-insensitively when
+    // anchors_icase is set (anchors must then be lowercase).
+    std::vector<std::string> anchors;
+    bool anchors_icase = false;
 };
+
+// True when `line` (and `lower`, its ASCII-lowercased copy) passes the rule's
+// literal prefilter.
+bool prefilter_pass(const Rule& rule, const std::string& line, const std::string& lower);
 
 // Built-in rules. Specific token formats come first and the generic
 // "name = value" rule comes last, so the scanner can drop the generic hit

@@ -86,6 +86,7 @@ ScanReport scan_staged(const fs::path& repo, const ScanOptions& opts) {
             continue;
         }
         ++report.files_scanned;
+        report.bytes_scanned += data.size();
         auto found = scan_text(path, data, opts);
         report.findings.insert(report.findings.end(), std::make_move_iterator(found.begin()),
                                std::make_move_iterator(found.end()));

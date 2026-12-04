@@ -61,6 +61,30 @@ std::string redact(const std::string& secret) {
     return secret.substr(0, 4) + "**** (len=" + std::to_string(secret.size()) + ")";
 }
 
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    static const char* hex = "0123456789abcdef";
+                    out += "\\u00";
+                    out += hex[c >> 4];
+                    out += hex[c & 0xf];
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
 std::vector<Finding> scan_text(const std::string& name, const std::string& text,
                                const ScanOptions& opts) {
     std::vector<Finding> out;
@@ -75,8 +99,11 @@ std::vector<Finding> scan_text(const std::string& name, const std::string& text,
         if (line.size() > kMaxLineLength) line.resize(kMaxLineLength);
 
         std::vector<std::pair<std::size_t, std::size_t>> claimed;  // [begin, end) on this line
+        std::string lower(line);
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
         for (const Rule& rule : builtin_rules()) {
+            if (opts.use_prefilter && !prefilter_pass(rule, line, lower)) continue;
             for (std::sregex_iterator it(line.begin(), line.end(), rule.pattern), end; it != end;
                  ++it) {
                 const std::smatch& m = *it;
@@ -133,6 +160,7 @@ void scan_one(const fs::path& path, const ScanOptions& opts, ScanReport& report)
     }
 
     ++report.files_scanned;
+    report.bytes_scanned += data.size();
     auto found = scan_text(path.generic_string(), data, opts);
     report.findings.insert(report.findings.end(), std::make_move_iterator(found.begin()),
                            std::make_move_iterator(found.end()));
